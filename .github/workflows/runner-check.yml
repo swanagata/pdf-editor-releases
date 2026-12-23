@@ -1,0 +1,16 @@
+name: Runner check
+# Temporary: shows whether GitHub starts jobs in this repository. Reads nothing, uses no secrets.
+on:
+  push:
+    branches: [claude/build-here]
+permissions: {}
+jobs:
+  start:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 2
+    steps:
+      - run: echo started
