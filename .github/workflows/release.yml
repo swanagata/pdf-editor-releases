@@ -1,0 +1,432 @@
+name: Release
+
+# Builds, signs and drafts a PDF Editor release here. The source stays in its private
+# repository: each job checks out one commit of it with a read-only deploy key.
+#
+# Run it from Actions > Release > Run workflow, on main, with the version and the full
+# commit. It leaves a draft release with the installers and latest.json. Publishing the
+# draft as Latest is what offers the update to every installed copy.
+#
+# This repository is public, so:
+# - No caches and no artifacts: other people's pull requests could read them, and they
+#   would hold parts of the private source. Files go only to the draft release.
+# - Logs are public. Don't print source, environment variables or keys.
+# - The keys are in the "release" environment, which only main can use. setup-release.sh
+#   puts them there.
+# - Never add a pull_request or pull_request_target trigger to this workflow.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version, as in package.json (e.g. 0.5.1)
+        required: true
+      commit:
+        description: Full SHA of the source commit
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  test:
+    environment: release
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.platform }}
+    timeout-minutes: 45
+    steps:
+      - name: Check out the source (private repository, read-only key)
+        uses: actions/checkout@v4
+        with:
+          repository: swanagata/pdf-editor
+          ref: ${{ inputs.commit }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+
+      # The Bun in .bun-version, so every build and test run uses the same one.
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: .bun-version
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Version is the same everywhere
+        run: bun run bump --check
+
+      - name: Type-check
+        if: runner.os == 'macOS'
+        run: bunx tsc --noEmit
+
+      - name: App tests (bun test)
+        run: bun test
+
+      # The Rust side has Windows-only paths (src-tauri/src/legacy_assistants.rs: where Claude
+      # Desktop keeps its settings, the Microsoft Store layout); this is where they run.
+      # It still runs when an earlier test step failed, so one run shows every failure.
+      - name: App's Rust tests (Windows)
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+  # The draft every build attaches its installers to. A published version is never rebuilt.
+  draft:
+    needs: test
+    environment: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check the version and the commit
+        env:
+          VERSION: ${{ inputs.version }}
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Not a version: use MAJOR.MINOR.PATCH."; exit 1; }
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Not a full commit SHA."; exit 1; }
+
+      - name: Check out the source (private repository, read-only key)
+        uses: actions/checkout@v4
+        with:
+          repository: swanagata/pdf-editor
+          ref: ${{ inputs.commit }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+
+      # The release page's text is RELEASE_BODY, at the top of the source's release.yml.
+      - name: Make the draft release, or find it
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: v${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          drafts=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate \
+            --jq ".[] | select(.tag_name == \"$TAG\") | .draft")
+          if grep -qx false <<<"$drafts"; then
+            echo "::error::$TAG is already published. A build would replace its installers: bump the version."
+            exit 1
+          fi
+          if [ -z "$drafts" ]; then
+            yq -e '.env.RELEASE_BODY' .github/workflows/release.yml > "$RUNNER_TEMP/notes.md"
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --target main \
+              --title "PDF Editor $TAG" --notes-file "$RUNNER_TEMP/notes.md"
+          fi
+
+  build:
+    needs: draft
+    environment: release
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-latest # universal: Apple Silicon + Intel
+            args: --target universal-apple-darwin
+            rust-targets: aarch64-apple-darwin,x86_64-apple-darwin
+          - platform: ubuntu-22.04 # .deb, .rpm, .AppImage
+            args: ""
+            rust-targets: ""
+          - platform: windows-latest # .msi, NSIS .exe
+            args: ""
+            rust-targets: ""
+    runs-on: ${{ matrix.platform }}
+    timeout-minutes: 90
+    steps:
+      - name: Check out the source (private repository, read-only key)
+        uses: actions/checkout@v4
+        with:
+          repository: swanagata/pdf-editor
+          ref: ${{ inputs.commit }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+
+      # Every build that may release signs its updater files. Without the key, or with the
+      # placeholder public key still in tauri.conf.json, stop now rather than after the build.
+      - name: The updater signing key is set
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if grep -q REPLACE_WITH_UPDATER_PUBLIC_KEY src-tauri/tauri.conf.json; then
+            echo "::error::plugins.updater.pubkey in src-tauri/tauri.conf.json is still the placeholder: generate the updater key and paste its public half there (docs/RELEASING.md)."; exit 1
+          fi
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "::error::Missing TAURI_SIGNING_PRIVATE_KEY secret: updates must be signed (docs/RELEASING.md)."; exit 1
+          fi
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+
+      - name: Write the App Store Connect API key
+        if: runner.os == 'macOS'
+        env:
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+        run: |
+          if [ -z "$APPLE_API_KEY_P8" ]; then
+            echo "::error::Missing APPLE_API_KEY_P8 secret: macOS builds must be notarized."; exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/keys"
+          printf '%s' "$APPLE_API_KEY_P8" > "$RUNNER_TEMP/keys/AuthKey_$APPLE_API_KEY.p8"
+          echo "APPLE_API_KEY_PATH=$RUNNER_TEMP/keys/AuthKey_$APPLE_API_KEY.p8" >> "$GITHUB_ENV"
+
+      # The Bun in .bun-version, so every build and test run uses the same one.
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: .bun-version
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust-targets }}
+
+      - name: Install frontend dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Version is the same everywhere (and matches the tag)
+        shell: bash
+        env:
+          TAG: v${{ inputs.version }}
+        run: bun run bump --check "$TAG"
+
+      # Tauri signs the app with the Developer ID, the hardened runtime and Entitlements.plist.
+      # Nothing is uploaded here: the DMG goes to the draft once it is checked, notarized and stapled.
+      - name: Build, sign and notarize (macOS)
+        if: runner.os == 'macOS'
+        uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0.6.2
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          # Signs the updater archive, PDF Editor.app.tar.gz(.sig).
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tagName: ""
+          tauriScript: bun run tauri
+          args: ${{ matrix.args }}
+
+      # The signature (Developer ID, hardened runtime, timestamp, entitlements), Gatekeeper,
+      # the stapled ticket, the oldest macOS the app runs on, its version, and that the AI
+      # assistants' server isn't inside.
+      - name: Check the app (macOS)
+        if: runner.os == 'macOS'
+        run: bun run smoke:app "src-tauri/target/universal-apple-darwin/release/bundle/macos/PDF Editor.app" --signed
+
+      # Tauri notarizes and staples the app inside the DMG; notarize and staple the DMG
+      # itself too, so the download passes Gatekeeper as a whole, even offline.
+      - name: Notarize and staple the DMG (macOS)
+        if: runner.os == 'macOS'
+        env:
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+        run: |
+          DMG=$(find src-tauri/target/universal-apple-darwin/release/bundle/dmg -maxdepth 1 -name "*.dmg" | head -n1)
+          xcrun notarytool submit "$DMG" --key "$APPLE_API_KEY_PATH" --key-id "$APPLE_API_KEY" \
+            --issuer "$APPLE_API_ISSUER" --wait | tee notary.log
+          grep -q "status: Accepted" notary.log
+          xcrun stapler staple "$DMG"
+          xcrun stapler validate "$DMG"
+          spctl -a -vvv -t open --context context:primary-signature "$DMG"
+
+      # The updater archive is the .app Tauri notarized and stapled, packed after that.
+      # Check it is, since in-app updates install it as it is.
+      - name: Check the updater archive holds the notarized app (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          TAR="src-tauri/target/universal-apple-darwin/release/bundle/macos/PDF Editor.app.tar.gz"
+          test -s "$TAR" && test -s "$TAR.sig"
+          X="$RUNNER_TEMP/updater-app"; mkdir -p "$X"; tar -xzf "$TAR" -C "$X"
+          codesign --verify --deep --strict --verbose=2 "$X/PDF Editor.app"
+          xcrun stapler validate "$X/PDF Editor.app"
+          spctl -a -vvv -t exec "$X/PDF Editor.app"
+
+      # Exact names from the version (older versions' files may still be beside them), with
+      # the spaces GitHub would turn into dots already dots, so the names are known.
+      - name: Attach the DMG and the updater archive to the draft release (macOS)
+        if: runner.os == 'macOS'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: v${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          V=$(bun scripts/version.ts)
+          B=src-tauri/target/universal-apple-darwin/release/bundle
+          OUT="$RUNNER_TEMP/release"; mkdir -p "$OUT"
+          cp "$B/dmg/PDF Editor_${V}_universal.dmg" "$OUT/PDF.Editor_${V}_universal.dmg"
+          cp "$B/macos/PDF Editor.app.tar.gz" "$OUT/PDF.Editor_${V}_universal.app.tar.gz"
+          cp "$B/macos/PDF Editor.app.tar.gz.sig" "$OUT/PDF.Editor_${V}_universal.app.tar.gz.sig"
+          gh release upload "$TAG" "$OUT"/* --clobber --repo "$GITHUB_REPOSITORY"
+
+      - name: Build (Windows, Linux)
+        if: runner.os != 'macOS'
+        uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0.6.2
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          # Build only: the files go to the draft below, once their checks passed.
+          tagName: ""
+          tauriScript: bun run tauri
+          args: ${{ matrix.args }}
+
+      # 0.2.0 to 0.4.1 installed a server for AI assistants beside the app, and AI clients keep
+      # it running. Installing this version over one of them must stop that server and remove
+      # its files, and so must uninstalling (src-tauri/windows/hooks.nsh). The NSIS .exe is
+      # installed silently in its per-user default, %LOCALAPPDATA%\PDF Editor; stand-ins play
+      # the old files, with a copy of bun.exe as the running server.
+      - name: Check the installer removes the old AI assistants' server (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = Get-ChildItem src-tauri/target/release/bundle/nsis/*-setup.exe | Select-Object -First 1
+          $dir = Join-Path $env:LOCALAPPDATA 'PDF Editor'
+          $server = Join-Path $dir 'pdf-editor-mcp.exe'
+          $old = @($server, (Join-Path $dir 'pdf-editor-core.exe'), (Join-Path $dir 'mcp'))
+
+          function Install-Setup {
+            $p = Start-Process $setup.FullName -ArgumentList '/S' -Wait -PassThru
+            if ($p.ExitCode -ne 0) { throw "$($setup.Name) /S exited $($p.ExitCode)" }
+          }
+          # What an older version left in the install folder, its server running as under an AI client.
+          function Add-OldServer {
+            Copy-Item (Get-Command bun.exe).Source $server
+            Set-Content (Join-Path $dir 'pdf-editor-core.exe') 'x'
+            New-Item -ItemType Directory -Force (Join-Path $dir 'mcp\pdfjs\cmaps'), (Join-Path $dir 'mcp\fonts') | Out-Null
+            Set-Content (Join-Path $dir 'mcp\pdfjs\cmaps\x.bcmap') 'x'
+            Set-Content (Join-Path $dir 'mcp\fonts\x.woff2') 'x'
+            $process = Start-Process $server -ArgumentList @('-e', 'setInterval(()=>{},1000)') -PassThru -WindowStyle Hidden
+            Start-Sleep -Seconds 5
+            if ($process.HasExited) { throw "The stand-in server stopped at once (exit $($process.ExitCode))" }
+            return $process
+          }
+          function Assert-OldServerGone($after) {
+            foreach ($path in $old) {
+              if (Test-Path $path) { throw "$after left $path behind" }
+            }
+          }
+
+          Install-Setup
+          if (-not (Test-Path (Join-Path $dir 'uninstall.exe'))) { throw "$($setup.Name) /S didn't install into $dir" }
+
+          $running = Add-OldServer
+          Install-Setup
+          if (-not $running.WaitForExit(15000)) { throw "Installing over an older version left its server running" }
+          Assert-OldServerGone 'Installing over an older version'
+
+          $running = Add-OldServer
+          $p = Start-Process (Join-Path $dir 'uninstall.exe') -ArgumentList @('/S', "_?=$dir") -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "uninstall.exe /S exited $($p.ExitCode)" }
+          if (-not $running.WaitForExit(15000)) { throw "The uninstaller left the old server running" }
+          Assert-OldServerGone 'The uninstaller'
+
+      # Named as GitHub names them (spaces become dots), the same as the earlier releases.
+      # Tauri signs the .deb and .rpm for the updater too, but nothing updates them in the
+      # app (they have no key in latest.json), so their .sig files stay behind.
+      - name: Attach the installers to the draft release (Windows, Linux)
+        if: runner.os != 'macOS'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: v${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          V=$(bun scripts/version.ts)
+          B=src-tauri/target/release/bundle
+          OUT="$RUNNER_TEMP/release"; mkdir -p "$OUT"
+          if [ "$RUNNER_OS" = Windows ]; then
+            files=("nsis/PDF Editor_${V}_x64-setup.exe" "nsis/PDF Editor_${V}_x64-setup.exe.sig"
+                   "msi/PDF Editor_${V}_x64_en-US.msi" "msi/PDF Editor_${V}_x64_en-US.msi.sig")
+          else
+            files=("appimage/PDF Editor_${V}_amd64.AppImage" "appimage/PDF Editor_${V}_amd64.AppImage.sig"
+                   "deb/PDF Editor_${V}_amd64.deb" "rpm/PDF Editor-${V}-1.x86_64.rpm")
+          fi
+          for f in "${files[@]}"; do n=$(basename "$f"); cp "$B/$f" "$OUT/${n// /.}"; done # fails if one is missing
+          gh release upload "$TAG" "$OUT"/* --clobber --repo "$GITHUB_REPOSITORY"
+
+  # latest.json, the manifest installed apps read, once every build attached its files.
+  manifest:
+    needs: build
+    environment: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check out the source (private repository, read-only key)
+        uses: actions/checkout@v4
+        with:
+          repository: swanagata/pdf-editor
+          ref: ${{ inputs.commit }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: .bun-version
+
+      - name: Install minisign
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y minisign
+
+      # tauri build only warns when the private key doesn't match the public key the
+      # app was built with. A mismatch would ship updates no installed app accepts, so
+      # check every updater file against that public key here, independently of Tauri.
+      # Both the key in tauri.conf.json and each .sig are a minisign file, base64.
+      # The apps also require the version in the signature's trusted comment
+      # (plugins.updater.requireSignedVersion), so check it is this tag's.
+      - name: Check every updater file against the app's public key
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: v${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          D="$RUNNER_TEMP/updater"; mkdir -p "$D/sigs" "$D/files"
+          jq -r .plugins.updater.pubkey src-tauri/tauri.conf.json | base64 -d > "$D/updater.pub"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern '*.sig' --dir "$D/sigs"
+          for sig in "$D"/sigs/*.sig; do
+            name=$(basename "$sig" .sig)
+            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$name" --dir "$D/files"
+            base64 -d < "$sig" > "$D/minisig"
+            out=$(minisign -V -m "$D/files/$name" -p "$D/updater.pub" -x "$D/minisig") \
+              || { echo "::error::$name.sig doesn't match plugins.updater.pubkey: TAURI_SIGNING_PRIVATE_KEY isn't the key for that public key."; exit 1; }
+            echo "$name: $out"
+            sed -n 's/^Trusted comment: //p' <<<"$out" | tr '\t' '\n' | grep -qx "version:${TAG#v}" \
+              || { echo "::error::$name.sig isn't signed for version ${TAG#v}: apps would refuse it."; exit 1; }
+            rm "$D/files/$name"
+          done
+
+      - name: Write latest.json and attach it to the draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: v${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          bun scripts/updater-manifest.ts "${TAG#v}" "$RUNNER_TEMP/updater/sigs" > "$RUNNER_TEMP/latest.json"
+          cat "$RUNNER_TEMP/latest.json"
+          gh release upload "$TAG" "$RUNNER_TEMP/latest.json" --clobber --repo "$GITHUB_REPOSITORY"
+
+      # The signatures are inside latest.json.
+      - name: Remove the .sig files from the draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: v${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          for sig in "$RUNNER_TEMP"/updater/sigs/*.sig; do
+            gh release delete-asset "$TAG" "$(basename "$sig")" --yes --repo "$GITHUB_REPOSITORY"
+          done
